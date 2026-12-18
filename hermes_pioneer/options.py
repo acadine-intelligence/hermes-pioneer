@@ -129,7 +129,8 @@ def report(get: Callable[[str, Any], Any], inventory: dict) -> dict[str, Any]:
                          "how": "/pioneer judge jev"})
         elif keys.get("GEMINI_API_KEY"):
             recs.append({"do": "Turn on the Gemini judge", "why": "You already have a Gemini key. The model that invents a gap "
-                         "also rules on its rivals; a calibrated second judge keeps that honest for a fraction of a cent.",
+                         "also rules on its rivals; a second judge keeps that honest. It sends gap and candidate descriptions "
+                         "to Google, and the key must be allowed to call the Decisions API.",
                          "how": "/pioneer judge gemini"})
         else:
             recs.append({"do": "Turn on the second judge with your own model", "why": "The model that invents a gap also rules on "

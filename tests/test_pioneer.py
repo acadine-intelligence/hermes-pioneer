@@ -412,6 +412,89 @@ def test_gemini_judge_moves_the_verdict_like_any_other_judge(home, project, tmp_
     assert out["judge"]["backend"] == "gemini (gemini-decision-2)"
 
 
+def test_jev_judge_request_and_both_reply_shapes(monkeypatch):
+    sent = {}
+    replies = [{"result": {"answers": {"C1": {"noul": 0.8}}}}, {"C1": {"noul": 0.3}}]
+
+    def fake_post(url, body, headers, timeout):
+        sent.update(url=url, body=body, headers=headers)
+        return replies.pop(0)
+    monkeypatch.setattr(judge, "_post", fake_post)
+    ask, status = judge.build("jev", secret=lambda n: " k-jev\n" if n == "TYPESAFE_API_KEY" else None)
+    cands = [{"id": "C1", "title": "a", "text": "x"}]
+    assert judge.judge(ask, {"title": "t"}, cands) == ({"C1": 0.8}, None)        # wrapped in {result: ...}
+    assert judge.judge(ask, {"title": "t"}, cands) == ({"C1": 0.3}, None)        # bare answers
+    assert sent["url"] == judge.JEV_URL and sent["headers"] == {"Authorization": "Bearer k-jev"}
+    assert set(sent["body"]) == {"state", "model", "questions"} and sent["body"]["model"] == judge.JEV_MODEL
+    assert set(sent["body"]["questions"]) == {"C1"}
+    for bad in ("http://example.com/x", "https:///x"):
+        with pytest.raises(ValueError, match="https"):
+            judge.jev_ask("k", url=bad)
+        with pytest.raises(ValueError, match="https"):
+            judge.gemini_ask("k", url=bad)
+
+
+def test_post_sends_no_query_merges_headers_and_reports_only_a_status(monkeypatch):
+    log = {}
+
+    class Resp:
+        def __init__(self, status, payload): self.status, self.payload = status, payload
+        def read(self): return self.payload
+
+    class Conn:
+        def __init__(self, host, port, timeout): log.update(host=host, port=port, closed=False)
+        def request(self, method, path, body, headers): log.update(method=method, path=path, body=body, headers=headers)
+        def getresponse(self): return log["resp"]
+        def close(self): log["closed"] = True
+    monkeypatch.setattr(judge.http.client, "HTTPSConnection", Conn)
+    log["resp"] = Resp(200, b'{"answers": {}}')
+    assert judge._post("https://example.com/v1/x?key=SECRET", {"a": 1}, {"x-goog-api-key": "k"}, 3.0) == {"answers": {}}
+    assert (log["host"], log["port"], log["method"], log["path"]) == ("example.com", 443, "POST", "/v1/x")
+    assert log["headers"]["x-goog-api-key"] == "k" and log["headers"]["Content-Type"] == "application/json" and log["closed"]
+    log["resp"] = Resp(400, b'{"error": {"status": "INVALID_ARGUMENT", "message": "the key k-secret is bad"}}')
+    with pytest.raises(RuntimeError) as exc:
+        judge._post("https://example.com/v1/x", {}, {}, 3.0)
+    assert str(exc.value) == "HTTP 400 INVALID_ARGUMENT" and log["closed"]
+    log["resp"] = Resp(500, b"<html>k-secret</html>")
+    with pytest.raises(RuntimeError) as exc:
+        judge._post("https://example.com/v1/x", {}, {}, 3.0)
+    assert str(exc.value) == "HTTP 500"
+
+
+@pytest.mark.parametrize("mode,name", [("gemini", "GEMINI_API_KEY"), ("jev", "TYPESAFE_API_KEY")])
+def test_a_key_never_reaches_an_error_the_run_file_or_the_tool_result(home, project, tmp_path, monkeypatch, mode, name):
+    key = "sk-DISTINCT-9f3a"
+    ask, status = judge.build(mode, secret=lambda n: "sk-DIS\nTINCT" if n == name else None)   # a newline inside the key
+    assert ask is None and status == f"{mode}: {name} has characters a key cannot have, so the judge is off"
+    assert judge.clean_key(key + "\r\n") == key and judge.clean_key("a b") is None and judge.clean_key(None) is None
+
+    def leaky(url, body, headers, timeout):                    # what http.client does with a bad header value
+        raise ValueError(f"Invalid header value b'{list(headers.values())[0]}'")
+    monkeypatch.setattr(judge, "_post", leaky)
+    svc = make(home, tmp_path / "k", cfg={"judge": mode}, secret=lambda n: key if n == name else None)
+    run, _ = round_one(svc, project)
+    out = checked(svc, run, {})
+    assert out["judge"]["error"] == "ValueError" and out["result"]["verdict"] == "pioneer"
+    assert key not in json.dumps(out)
+    assert not [f for f in (tmp_path / "k").rglob("*") if f.is_file() and key in f.read_text(errors="ignore")]
+
+
+def test_a_failed_judge_pass_does_not_keep_the_last_judges_numbers(home, project, tmp_path, monkeypatch):
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.9} for k in body["questions"]}})
+    svc = make(home, tmp_path / "s", cfg={"judge": "gemini"}, secret=lambda n: "k")
+    run, _ = round_one(svc, project)
+    assert checked(svc, run, {})["result"]["verdict"] == "adopt"
+
+    def down(url, body, headers, timeout):
+        raise RuntimeError("HTTP 503")
+    monkeypatch.setattr(judge, "_post", down)
+    out = checked(svc, run, {})
+    assert out["judge"]["error"] == "RuntimeError: HTTP 503" and out["result"]["verdict"] == "pioneer"
+    _, g = svc.trail.find_gap(f"{run}.g1")
+    assert not [c for c in g["absence"]["candidates"] if "judge_p" in c]
+
+
 def test_judge_questions_address_rows_by_id():
     cands = [{"id": "C1", "title": "a", "text": "x"}, {"id": "C2", "title": "b", "text": "y"}]
     qs = judge.questions_for(cands)

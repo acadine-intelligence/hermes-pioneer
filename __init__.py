@@ -272,7 +272,7 @@ USAGE = """/pioneer                    the ranked board for the latest round
 /pioneer setup              options, what you already have, what to turn on
 /pioneer enable <id>        turn a source or seed input on (hn, github, openalex, local, firecrawl, workspace, memory, chats)
 /pioneer disable <id>       turn it off
-/pioneer judge off|llm|jev|gemini  second judge on the absence check
+/pioneer judge <choice>     second judge on the absence check: off, llm, jev or gemini
 To run a round, ask the agent: "run pioneer" (it loads the pioneer:run skill)."""
 
 

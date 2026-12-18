@@ -379,6 +379,8 @@ class Pioneer:
             ask, status = judge_mod.build(self._settings()["judge"], secret=self.secret, llm=self.llm)
             ab["judge"] = {"backend": status}
             if ask is not None:
+                for cand in ab["candidates"]:   # an earlier pass may have used another judge
+                    cand.pop("judge_p", None)
                 probs, err = judge_mod.judge(ask, gap, ab["candidates"])
                 for cid, p in probs.items():
                     by_id[cid]["judge_p"] = p

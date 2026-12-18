@@ -6,7 +6,7 @@ beside the ruling, and ``score.coverage`` lets it raise how much a candidate cov
 So a judge can only cost a gap originality.
 
 Backends: ``jev`` (TypeSafe System One) and ``gemini`` (Google Gemini Decisions API,
-``gemini-decision-2``), both calibrated decision models, and ``llm`` (your own Hermes model through
+``gemini-decision-2``), both decision models that return a probability, and ``llm`` (your own Hermes model through
 ``ctx.llm``, in a fresh context). Every failure leaves the rulings as they were.
 """
 
@@ -53,10 +53,35 @@ def questions_for(candidates: list[dict]) -> dict:
     return out
 
 
-def _post(url: str, body: dict, headers: dict, timeout: float) -> Any:
+def _https(url: str) -> urllib.parse.SplitResult:
     u = urllib.parse.urlsplit(url)
     if u.scheme != "https" or not u.hostname:
         raise ValueError("decision model URL must be https")
+    return u
+
+
+def clean_key(key: Any) -> str | None:
+    """A key with surrounding whitespace removed, or None when it holds a character no key can have.
+
+    A stray newline in a key makes the HTTP library raise an error that quotes the whole header, key
+    included. Refusing such a key here keeps it out of every error string and every stored run.
+    """
+    key = key.strip() if isinstance(key, str) else ""
+    return key if key and key.isascii() and key.isprintable() and " " not in key else None
+
+
+def _status_word(payload: bytes) -> str:
+    """The API's own short error code (``error.status`` or ``error.code``), never its message text."""
+    try:
+        err = json.loads(payload.decode("utf-8")).get("error")
+        word = (err.get("status") or err.get("code")) if isinstance(err, dict) else None
+        return f" {word}" if isinstance(word, str) and word.replace("_", "").isalnum() and len(word) <= 40 else ""
+    except Exception:
+        return ""
+
+
+def _post(url: str, body: dict, headers: dict, timeout: float) -> Any:
+    u = _https(url)
     conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout)
     try:
         conn.request("POST", u.path or "/", body=json.dumps(body).encode("utf-8"), headers={
@@ -64,15 +89,14 @@ def _post(url: str, body: dict, headers: dict, timeout: float) -> Any:
         resp = conn.getresponse()
         payload = resp.read()
         if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}")
+            raise RuntimeError(f"HTTP {resp.status}{_status_word(payload)}")
         return json.loads(payload.decode("utf-8"))
     finally:
         conn.close()
 
 
 def jev_ask(key: str, *, url: str = JEV_URL, model: str = JEV_MODEL, timeout: float = 8.0) -> Ask:
-    if urllib.parse.urlsplit(url).scheme != "https":
-        raise ValueError("decision model URL must be https")
+    _https(url)
 
     def ask(state: dict, questions: dict) -> dict:
         data = _post(url, {"state": state, "model": model, "questions": questions},
@@ -91,8 +115,7 @@ def gemini_ask(key: str, *, url: str = GEMINI_URL, model: str = GEMINI_MODEL, ti
     ``q0``, ``q1``... and mapped back, so a candidate id never has to fit that rule. The reply carries
     no model name, so only its shape can be checked: answers under keys that were not asked are dropped.
     """
-    if urllib.parse.urlsplit(url).scheme != "https":
-        raise ValueError("decision model URL must be https")
+    _https(url)
 
     def ask(state: dict, questions: dict) -> dict:
         keys = {f"q{i}": qid for i, qid in enumerate(questions)}
@@ -127,9 +150,12 @@ def build(mode: str, *, secret: Callable[[str], str | None] | None = None, llm: 
     """Return (ask, status line). ``ask`` is None when the judge is off or cannot run."""
     mode = str(mode or "off").lower()
     if mode in KEY_NAMES:
-        key = secret(KEY_NAMES[mode]) if secret else None
-        if not key:
+        raw = secret(KEY_NAMES[mode]) if secret else None
+        if not raw:
             return None, f"{mode}: {KEY_NAMES[mode]} is not set, so the judge is off"
+        key = clean_key(raw)
+        if not key:
+            return None, f"{mode}: {KEY_NAMES[mode]} has characters a key cannot have, so the judge is off"
         return (jev_ask(key), "jev") if mode == "jev" else (gemini_ask(key), f"gemini ({GEMINI_MODEL})")
     if mode == "llm":
         if llm is None:
@@ -146,8 +172,10 @@ def judge(ask: Ask | None, gap: dict, candidates: list[dict]) -> tuple[dict[str,
     batch = sorted(candidates, key=lambda c: (c.get("ruling") == "unrelated", -(c.get("engagement") or 0)))[:MAX_CANDIDATES]
     try:
         raw = ask(state_for(gap, batch), questions_for(batch))
-    except Exception as exc:
+    except RuntimeError as exc:     # raised by this module: an HTTP status or a shape note, never request text
         return {}, f"{type(exc).__name__}: {exc}"[:160]
+    except Exception as exc:        # a library error can quote the request, headers included: keep the type only
+        return {}, type(exc).__name__
     out: dict[str, float] = {}
     for c in batch:
         v = raw.get(c["id"]) if isinstance(raw, dict) else None
