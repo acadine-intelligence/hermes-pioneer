@@ -395,7 +395,7 @@ def test_gemini_judge_maps_keys_sends_the_key_in_a_header_and_checks_the_reply_s
     assert '"acme/cron watch"' in sent["body"]["questions"]["q0"]["instructions"]
     sent["broken"] = True                                      # a reply with no answers is not evidence
     probs, err = judge.judge(ask, {"title": "t"}, cands)
-    assert probs == {} and "unexpected answer shape" in err
+    assert probs == {} and err == "unexpected answer shape"
     ask, status = judge.build("gemini", secret=lambda n: None)
     assert ask is None and status == "gemini: GEMINI_API_KEY is not set, so the judge is off"
     with pytest.raises(ValueError, match="https"):
@@ -454,11 +454,13 @@ def test_post_sends_no_query_merges_headers_and_reports_only_a_status(monkeypatc
     log["resp"] = Resp(400, b'{"error": {"status": "INVALID_ARGUMENT", "message": "the key k-secret is bad"}}')
     with pytest.raises(RuntimeError) as exc:
         judge._post("https://example.com/v1/x", {}, {}, 3.0)
-    assert str(exc.value) == "HTTP 400 INVALID_ARGUMENT" and log["closed"]
-    log["resp"] = Resp(500, b"<html>k-secret</html>")
-    with pytest.raises(RuntimeError) as exc:
-        judge._post("https://example.com/v1/x", {}, {}, 3.0)
-    assert str(exc.value) == "HTTP 500"
+    assert str(exc.value) == "HTTP 400 INVALID_ARGUMENT" and log["closed"] and isinstance(exc.value, judge.JudgeError)
+    for body in (b"<html>k-secret</html>", b'{"error": {"status": "AIzaSyD4nR7kQ2mXw9bLpT6vHc1ZsE8uJf0GyNa"}}',
+                 b'{"error": {"status": "Mixed_Case"}}', '{"error": {"status": "ÄÖÜ"}}'.encode()):
+        log["resp"] = Resp(500, body)                          # nothing that could be a key or free text is echoed
+        with pytest.raises(judge.JudgeError) as exc:
+            judge._post("https://example.com/v1/x", {}, {}, 3.0)
+        assert str(exc.value) == "HTTP 500"
 
 
 @pytest.mark.parametrize("mode,name", [("gemini", "GEMINI_API_KEY"), ("jev", "TYPESAFE_API_KEY")])
@@ -467,6 +469,15 @@ def test_a_key_never_reaches_an_error_the_run_file_or_the_tool_result(home, proj
     ask, status = judge.build(mode, secret=lambda n: "sk-DIS\nTINCT" if n == name else None)   # a newline inside the key
     assert ask is None and status == f"{mode}: {name} has characters a key cannot have, so the judge is off"
     assert judge.clean_key(key + "\r\n") == key and judge.clean_key("a b") is None and judge.clean_key(None) is None
+    blank = judge.build(mode, secret=lambda n: "  \n")
+    assert blank == (None, f"{mode}: {name} is not set, so the judge is off")
+    from hermes_pioneer import host
+    monkeypatch.setattr(host, "hermes_home", lambda: home)
+    monkeypatch.setattr(host, "_config", lambda: {})
+    monkeypatch.setattr(host, "_catalog", lambda cap=4000: [])
+    monkeypatch.setattr(host, "secret", lambda n: "sk-DIS\nTINCT")
+    keys = host.inventory()["keys"]                            # setup does not call a refused judge key ready
+    assert keys[name] is False and keys["FIRECRAWL_API_KEY"] is True
 
     def leaky(url, body, headers, timeout):                    # what http.client does with a bad header value
         raise ValueError(f"Invalid header value b'{list(headers.values())[0]}'")
@@ -479,20 +490,62 @@ def test_a_key_never_reaches_an_error_the_run_file_or_the_tool_result(home, proj
     assert not [f for f in (tmp_path / "k").rglob("*") if f.is_file() and key in f.read_text(errors="ignore")]
 
 
-def test_a_failed_judge_pass_does_not_keep_the_last_judges_numbers(home, project, tmp_path, monkeypatch):
+def test_stored_judge_numbers_only_count_for_the_judge_now_in_use(home, project, tmp_path, monkeypatch):
+    cfg = {"judge": "gemini"}
     monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
         "answers": {k: {"noul": 0.9} for k in body["questions"]}})
-    svc = make(home, tmp_path / "s", cfg={"judge": "gemini"}, secret=lambda n: "k")
+    monkeypatch.setattr(judge, "MAX_CANDIDATES", 1)            # the cap: one row asked a pass
+    svc = make(home, tmp_path / "s", cfg=cfg, secret=lambda n: "k")
     run, _ = round_one(svc, project)
     assert checked(svc, run, {})["result"]["verdict"] == "adopt"
+    _, g = svc.trail.find_gap(f"{run}.g1")
+    first = [c for c in g["absence"]["candidates"] if "judge_p" in c]
+    assert len(first) == 1 and g["absence"]["judge_source"] == "gemini"
+    other = next(c for c in g["absence"]["candidates"] if c["id"] != first[0]["id"])
+
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.1} for k in body["questions"]}})
+    out = checked(svc, run, {other["title"]: "partial"})      # another row goes first; the 0.9 row is not asked again
+    _, g = svc.trail.find_gap(f"{run}.g1")
+    kept = {c["id"]: c["judge_p"] for c in g["absence"]["candidates"] if "judge_p" in c}
+    assert kept == {first[0]["id"]: 0.9, other["id"]: 0.1} and out["result"]["judge_exists"] == 0.9
 
     def down(url, body, headers, timeout):
-        raise RuntimeError("HTTP 503")
-    monkeypatch.setattr(judge, "_post", down)
+        raise judge.JudgeError("HTTP 503")
+    monkeypatch.setattr(judge, "_post", down)                 # same judge fails: its last numbers stay, the error shows
     out = checked(svc, run, {})
-    assert out["judge"]["error"] == "RuntimeError: HTTP 503" and out["result"]["verdict"] == "pioneer"
+    assert out["judge"]["error"] == "HTTP 503" and out["result"]["judge_exists"] == 0.9
+
+    cfg["judge"] = "off"                                       # judge off: numbers stay and the result says whose they are
+    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": "gemini"}
+
+    cfg["judge"] = "jev"                                       # another judge fails: gemini numbers must not count as jev's
+    out = checked(svc, run, {})
     _, g = svc.trail.find_gap(f"{run}.g1")
-    assert not [c for c in g["absence"]["candidates"] if "judge_p" in c]
+    assert out["judge"]["error"] == "HTTP 503" and out["result"]["verdict"] == "pioneer"
+    assert not [c for c in g["absence"]["candidates"] if "judge_p" in c] and g["absence"]["judge_source"] == "jev"
+
+
+def test_an_older_run_without_a_recorded_judge_source_reads_it_from_the_last_status(home, project, tmp_path, monkeypatch):
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.9} for k in body["questions"]}})
+    cfg = {"judge": "gemini"}
+    svc = make(home, tmp_path / "o", cfg=cfg, secret=lambda n: "k")
+    run, _ = round_one(svc, project)
+    checked(svc, run, {})
+    r, g = svc.trail.find_gap(f"{run}.g1")
+    del g["absence"]["judge_source"]                          # as a run stored before this field existed
+    svc.trail.save(r)
+
+    def down(url, body, headers, timeout):
+        raise judge.JudgeError("HTTP 503")
+    monkeypatch.setattr(judge, "_post", down)
+    assert checked(svc, run, {})["result"]["judge_exists"] == 0.9      # same judge: kept
+    r, g = svc.trail.find_gap(f"{run}.g1")
+    del g["absence"]["judge_source"]
+    svc.trail.save(r)
+    cfg["judge"] = "jev"
+    assert checked(svc, run, {})["result"]["judge_exists"] is None     # another judge: cleared
 
 
 def test_judge_questions_address_rows_by_id():

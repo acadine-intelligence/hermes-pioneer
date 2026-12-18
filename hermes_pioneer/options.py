@@ -34,8 +34,8 @@ OPTIONS: list[dict[str, Any]] = [
      "sends": "jev: the gap and candidate descriptions to api.typesafe.ai. gemini: the same to "
               "generativelanguage.googleapis.com (gemini-decision-2). llm: the same to your own Hermes model.",
      "needs": None, "state_needs": {"jev": "TYPESAFE_API_KEY", "gemini": "GEMINI_API_KEY"},
-     "cost": "jev: a fraction of a cent a gap, needs TYPESAFE_API_KEY. gemini: a fraction of a cent a gap, "
-             "needs GEMINI_API_KEY. llm: your own tokens."},
+     "cost": "jev: a fraction of a cent a gap, needs TYPESAFE_API_KEY. gemini: about 3,000 input tokens for a gap "
+             "with 20 candidates, billed to your Google key, needs GEMINI_API_KEY. llm: your own tokens."},
     {"id": "workspace", "group": "seed", "setting": "seed_workspace", "default": True, "title": "Read the project folder",
      "adds": "README, agent rules, manifests, top-level names and the last 15 commit subjects.",
      "sends": "nothing; shown to your own model only", "needs": None, "cost": "free"},

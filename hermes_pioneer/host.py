@@ -12,6 +12,10 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from .judge import KEY_NAMES, clean_key
+
+JUDGE_KEYS = frozenset(KEY_NAMES.values())
+
 PLUGIN_NAME = "pioneer"
 
 
@@ -129,7 +133,9 @@ def inventory() -> dict[str, Any]:
         "plugins": [str(p) for p in plugins] if isinstance(plugins, list) else [],
         "mcp_servers": sorted(str(k) for k in mcp) if isinstance(mcp, dict) else [],
         "catalog": _catalog(),
-        "keys": {name: bool(secret(name)) for name in ("FIRECRAWL_API_KEY", "TYPESAFE_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN")},
+        # A judge key the judge would refuse (see judge.clean_key) is not a key you have.
+        "keys": {name: bool(clean_key(secret(name)) if name in JUDGE_KEYS else secret(name))
+                 for name in ("FIRECRAWL_API_KEY", "TYPESAFE_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN")},
         "clis": {name: bool(shutil.which(name)) for name in ("git", "gh")},
     }
 

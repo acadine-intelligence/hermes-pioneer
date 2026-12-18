@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import urllib.parse
 from typing import Any, Callable
 
@@ -53,6 +54,10 @@ def questions_for(candidates: list[dict]) -> dict:
     return out
 
 
+class JudgeError(RuntimeError):
+    """Raised only by this module, with text this module wrote: an HTTP status or a shape note."""
+
+
 def _https(url: str) -> urllib.parse.SplitResult:
     u = urllib.parse.urlsplit(url)
     if u.scheme != "https" or not u.hostname:
@@ -75,7 +80,7 @@ def _status_word(payload: bytes) -> str:
     try:
         err = json.loads(payload.decode("utf-8")).get("error")
         word = (err.get("status") or err.get("code")) if isinstance(err, dict) else None
-        return f" {word}" if isinstance(word, str) and word.replace("_", "").isalnum() and len(word) <= 40 else ""
+        return f" {word}" if isinstance(word, str) and re.fullmatch(r"[A-Z_]{3,40}|[a-z_]{3,40}", word) else ""
     except Exception:
         return ""
 
@@ -89,7 +94,7 @@ def _post(url: str, body: dict, headers: dict, timeout: float) -> Any:
         resp = conn.getresponse()
         payload = resp.read()
         if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}{_status_word(payload)}")
+            raise JudgeError(f"HTTP {resp.status}{_status_word(payload)}")
         return json.loads(payload.decode("utf-8"))
     finally:
         conn.close()
@@ -123,7 +128,7 @@ def gemini_ask(key: str, *, url: str = GEMINI_URL, model: str = GEMINI_MODEL, ti
                 "questions": {k: questions[qid] for k, qid in keys.items()}}
         data = _post(url, body, {"x-goog-api-key": key}, timeout)
         if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
-            raise RuntimeError("unexpected answer shape")
+            raise JudgeError("unexpected answer shape")
         return {keys[k]: v for k, v in data["answers"].items() if k in keys}
 
     return ask
@@ -151,7 +156,7 @@ def build(mode: str, *, secret: Callable[[str], str | None] | None = None, llm: 
     mode = str(mode or "off").lower()
     if mode in KEY_NAMES:
         raw = secret(KEY_NAMES[mode]) if secret else None
-        if not raw:
+        if not isinstance(raw, str) or not raw.strip():
             return None, f"{mode}: {KEY_NAMES[mode]} is not set, so the judge is off"
         key = clean_key(raw)
         if not key:
@@ -172,9 +177,9 @@ def judge(ask: Ask | None, gap: dict, candidates: list[dict]) -> tuple[dict[str,
     batch = sorted(candidates, key=lambda c: (c.get("ruling") == "unrelated", -(c.get("engagement") or 0)))[:MAX_CANDIDATES]
     try:
         raw = ask(state_for(gap, batch), questions_for(batch))
-    except RuntimeError as exc:     # raised by this module: an HTTP status or a shape note, never request text
-        return {}, f"{type(exc).__name__}: {exc}"[:160]
-    except Exception as exc:        # a library error can quote the request, headers included: keep the type only
+    except JudgeError as exc:       # this module's own text: an HTTP status or a shape note, never request text
+        return {}, str(exc)[:160]
+    except Exception as exc:        # any other error can quote the request, headers included: keep the type only
         return {}, type(exc).__name__
     out: dict[str, float] = {}
     for c in batch:
