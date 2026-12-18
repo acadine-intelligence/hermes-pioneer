@@ -371,6 +371,47 @@ def test_nearest_tool_prefers_judge_then_installed_and_judge_never_skips_close_r
     assert "C99" in asked and len(asked) == judge.MAX_CANDIDATES
 
 
+def test_gemini_judge_maps_keys_sends_the_key_in_a_header_and_checks_the_reply_shape(monkeypatch):
+    sent = {}
+
+    def fake_post(url, body, headers, timeout):
+        sent.update(url=url, body=body, headers=headers)
+        if sent.get("broken"):
+            return {"error": {"message": "nope"}}
+        return {"answers": {"q0": {"type": "noul", "noul": 0.93, "confidence": 0.93},
+                            "q1": {"type": "noul", "noul": 0.02, "confidence": 0.98}, "zz": {"noul": 1.0}},
+                "usage": {"total_input_tokens": 80}}
+    monkeypatch.setattr(judge, "_post", fake_post)
+    cands = [{"id": "acme/cron watch", "title": "a", "text": "x"}, {"id": "C2", "title": "b", "text": "y"}]
+    ask, status = judge.build("gemini", secret=lambda n: "k-123" if n == "GEMINI_API_KEY" else None)
+    assert status == "gemini (gemini-decision-2)"
+    probs, err = judge.judge(ask, {"title": "t", "one_line": "does x"}, cands)
+    assert err is None and probs == {"acme/cron watch": 0.93, "C2": 0.02}
+    assert sent["url"] == judge.GEMINI_URL and "k-123" not in sent["url"]
+    assert sent["headers"] == {"x-goog-api-key": "k-123"}
+    assert sent["body"]["model"] == "gemini-decision-2" and set(sent["body"]["questions"]) == {"q0", "q1"}
+    assert sent["body"]["input"][0]["type"] == "text"
+    assert json.loads(sent["body"]["input"][0]["text"])["candidates"][0]["_row_id"] == "acme/cron watch"
+    assert '"acme/cron watch"' in sent["body"]["questions"]["q0"]["instructions"]
+    sent["broken"] = True                                      # a reply with no answers is not evidence
+    probs, err = judge.judge(ask, {"title": "t"}, cands)
+    assert probs == {} and "unexpected answer shape" in err
+    ask, status = judge.build("gemini", secret=lambda n: None)
+    assert ask is None and status == "gemini: GEMINI_API_KEY is not set, so the judge is off"
+    with pytest.raises(ValueError, match="https"):
+        judge.gemini_ask("k", url="http://example.com/v1beta/decisions")
+
+
+def test_gemini_judge_moves_the_verdict_like_any_other_judge(home, project, tmp_path, monkeypatch):
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.9} for k in body["questions"]}})
+    svc = make(home, tmp_path / "g", cfg={"judge": "gemini"}, secret=lambda n: "k" if n == "GEMINI_API_KEY" else None)
+    run, _ = round_one(svc, project)
+    out = checked(svc, run, {})                                # model said unrelated, gemini says it exists
+    assert out["result"]["verdict"] == "adopt" and out["result"]["judge_exists"] == 0.9
+    assert out["judge"]["backend"] == "gemini (gemini-decision-2)"
+
+
 def test_judge_questions_address_rows_by_id():
     cands = [{"id": "C1", "title": "a", "text": "x"}, {"id": "C2", "title": "b", "text": "y"}]
     qs = judge.questions_for(cands)
@@ -522,6 +563,21 @@ def test_setup_flags_jev_judge_without_key():
     assert not any("TypeSafe key or switch" in r["do"] for r in keyed["recommended"])
 
 
+def test_setup_knows_the_gemini_judge():
+    get = lambda k, d=None: "gemini" if k == "judge" else d
+    rep = options.report(get, INVENTORY)
+    row = next(o for o in rep["options"] if o["id"] == "judge")
+    assert row["state"] == "gemini" and row["ready"] is False and row["needs"] == "GEMINI_API_KEY"
+    assert rep["recommended"][0]["do"] == "Add a Gemini key or switch the judge"
+    keyed = options.report(get, {**INVENTORY, "keys": {"GEMINI_API_KEY": True}})
+    assert next(o for o in keyed["options"] if o["id"] == "judge")["ready"] is True
+    off = options.report(lambda k, d=None: d, {**INVENTORY, "keys": {"GEMINI_API_KEY": True}})
+    assert any(r["how"] == "/pioneer judge gemini" for r in off["recommended"])
+    both = options.report(lambda k, d=None: d, {**INVENTORY, "keys": {"GEMINI_API_KEY": True, "TYPESAFE_API_KEY": True}})
+    assert any(r["how"] == "/pioneer judge jev" for r in both["recommended"])
+    assert "generativelanguage.googleapis.com" in row["sends"]
+
+
 # ---- adapter -------------------------------------------------------------------------------------
 
 class FakeCtx:
@@ -567,7 +623,9 @@ def test_plugin_registers_what_the_manifest_declares(home, project, tmp_path, mo
     assert "Firecrawl web search: on" in ctx.commands["pioneer"]("enable firecrawl")
     assert ctx.cfg == {"source_firecrawl": True}
     assert "needs FIRECRAWL_API_KEY" in ctx.commands["pioneer"]("enable firecrawl")
-    assert "takes: off, llm, jev" in ctx.commands["pioneer"]("judge maybe") and "judge" not in ctx.cfg
+    assert "takes: off, llm, jev, gemini" in ctx.commands["pioneer"]("judge maybe") and "judge" not in ctx.cfg
+    assert "needs GEMINI_API_KEY; until that is set the judge stays off" in ctx.commands["pioneer"]("judge gemini")
+    assert ctx.cfg.pop("judge") == "gemini"
     assert "No switch named" in ctx.commands["pioneer"]("enable judge")
     assert "no gaps yet" in ctx.commands["pioneer"]("")
     import argparse

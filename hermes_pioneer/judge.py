@@ -5,8 +5,9 @@ idea. A second judge looks at each candidate with no stake in the answer. Its pr
 beside the ruling, and ``score.coverage`` lets it raise how much a candidate covers, never lower it.
 So a judge can only cost a gap originality.
 
-Backends: ``jev`` (TypeSafe System One, a calibrated decision model) and ``llm`` (your own Hermes
-model through ``ctx.llm``, in a fresh context). Every failure leaves the rulings as they were.
+Backends: ``jev`` (TypeSafe System One) and ``gemini`` (Google Gemini Decisions API,
+``gemini-decision-2``), both calibrated decision models, and ``llm`` (your own Hermes model through
+``ctx.llm``, in a fresh context). Every failure leaves the rulings as they were.
 """
 
 from __future__ import annotations
@@ -22,13 +23,17 @@ VERSION = "pioneer-judge@1"
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_MODEL = "jev-latest"
 JEV_KEY_NAME = "TYPESAFE_API_KEY"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+GEMINI_MODEL = "gemini-decision-2"
+GEMINI_KEY_NAME = "GEMINI_API_KEY"
+KEY_NAMES = {"jev": JEV_KEY_NAME, "gemini": GEMINI_KEY_NAME}
 MAX_CANDIDATES = 20
 
 Ask = Callable[[dict, dict], dict]
 
 
 def state_for(gap: dict, candidates: list[dict]) -> dict:
-    """The only text that leaves the machine when the jev backend is on."""
+    """The only text that leaves the machine when the jev or gemini backend is on."""
     return {
         "gap": {"title": gap.get("title", ""), "does": gap.get("one_line", ""), "for": gap.get("buyer", ""),
                 "new_part": gap.get("mechanism", "")},
@@ -48,28 +53,55 @@ def questions_for(candidates: list[dict]) -> dict:
     return out
 
 
-def jev_ask(key: str, *, url: str = JEV_URL, model: str = JEV_MODEL, timeout: float = 8.0) -> Ask:
+def _post(url: str, body: dict, headers: dict, timeout: float) -> Any:
     u = urllib.parse.urlsplit(url)
     if u.scheme != "https" or not u.hostname:
         raise ValueError("decision model URL must be https")
-    hostname: str = u.hostname
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout)
+    try:
+        conn.request("POST", u.path or "/", body=json.dumps(body).encode("utf-8"), headers={
+            "Content-Type": "application/json", "Accept": "application/json", **headers})
+        resp = conn.getresponse()
+        payload = resp.read()
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        return json.loads(payload.decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def jev_ask(key: str, *, url: str = JEV_URL, model: str = JEV_MODEL, timeout: float = 8.0) -> Ask:
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError("decision model URL must be https")
 
     def ask(state: dict, questions: dict) -> dict:
-        body = json.dumps({"state": state, "model": model, "questions": questions}).encode("utf-8")
-        conn = http.client.HTTPSConnection(hostname, u.port or 443, timeout=timeout)
-        try:
-            conn.request("POST", u.path or "/", body=body, headers={
-                "Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer " + key})
-            resp = conn.getresponse()
-            payload = resp.read()
-            if resp.status != 200:
-                raise RuntimeError(f"HTTP {resp.status}")
-            data = json.loads(payload.decode("utf-8"))
-        finally:
-            conn.close()
+        data = _post(url, {"state": state, "model": model, "questions": questions},
+                     {"Authorization": "Bearer " + key}, timeout)
         if isinstance(data, dict) and isinstance(data.get("result"), dict):
             data = data["result"]
         return data.get("answers", data) if isinstance(data, dict) else {}
+
+    return ask
+
+
+def gemini_ask(key: str, *, url: str = GEMINI_URL, model: str = GEMINI_MODEL, timeout: float = 12.0) -> Ask:
+    """Gemini Decisions API. The state travels as one text block; the key goes in a header, never the URL.
+
+    The API only accepts question keys of letters, digits, ``_`` and ``-``. Questions are sent under
+    ``q0``, ``q1``... and mapped back, so a candidate id never has to fit that rule. The reply carries
+    no model name, so only its shape can be checked: answers under keys that were not asked are dropped.
+    """
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError("decision model URL must be https")
+
+    def ask(state: dict, questions: dict) -> dict:
+        keys = {f"q{i}": qid for i, qid in enumerate(questions)}
+        body = {"model": model, "input": [{"type": "text", "text": json.dumps(state, ensure_ascii=False)}],
+                "questions": {k: questions[qid] for k, qid in keys.items()}}
+        data = _post(url, body, {"x-goog-api-key": key}, timeout)
+        if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+            raise RuntimeError("unexpected answer shape")
+        return {keys[k]: v for k, v in data["answers"].items() if k in keys}
 
     return ask
 
@@ -94,11 +126,11 @@ def llm_ask(llm: Any, *, timeout: float = 40.0) -> Ask:
 def build(mode: str, *, secret: Callable[[str], str | None] | None = None, llm: Any = None) -> tuple[Ask | None, str]:
     """Return (ask, status line). ``ask`` is None when the judge is off or cannot run."""
     mode = str(mode or "off").lower()
-    if mode == "jev":
-        key = secret(JEV_KEY_NAME) if secret else None
+    if mode in KEY_NAMES:
+        key = secret(KEY_NAMES[mode]) if secret else None
         if not key:
-            return None, f"jev: {JEV_KEY_NAME} is not set, so the judge is off"
-        return jev_ask(key), "jev"
+            return None, f"{mode}: {KEY_NAMES[mode]} is not set, so the judge is off"
+        return (jev_ask(key), "jev") if mode == "jev" else (gemini_ask(key), f"gemini ({GEMINI_MODEL})")
     if mode == "llm":
         if llm is None:
             return None, "llm: the Hermes model is not available here, so the judge is off"

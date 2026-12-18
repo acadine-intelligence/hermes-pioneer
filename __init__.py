@@ -272,7 +272,7 @@ USAGE = """/pioneer                    the ranked board for the latest round
 /pioneer setup              options, what you already have, what to turn on
 /pioneer enable <id>        turn a source or seed input on (hn, github, openalex, local, firecrawl, workspace, memory, chats)
 /pioneer disable <id>       turn it off
-/pioneer judge off|llm|jev  second judge on the absence check
+/pioneer judge off|llm|jev|gemini  second judge on the absence check
 To run a round, ask the agent: "run pioneer" (it loads the pioneer:run skill)."""
 
 
@@ -288,8 +288,9 @@ def _switch(option_id: str, state: Any) -> str:
     note = ""
     if state and option.get("needs") and not host.secret(option["needs"]):
         note = f" It needs {option['needs']}; until that is set this source reports an error and the round continues."
-    if state == "jev" and not host.secret("TYPESAFE_API_KEY"):
-        note = " It needs TYPESAFE_API_KEY; until that is set the judge stays off."
+    key_name = option.get("state_needs", {}).get(state) if isinstance(state, str) else None
+    if key_name and not host.secret(key_name):
+        note = f" It needs {key_name}; until that is set the judge stays off."
     shown = state if isinstance(state, str) else ("on" if state else "off")
     return f"{option['title']}: {shown}.{note}\nSends: {option['sends']}. Cost: {option['cost']}."
 

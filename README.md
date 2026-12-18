@@ -72,12 +72,12 @@ Run `/pioneer setup` to see every option with its state, what it sends and what 
 | OpenAlex papers (`openalex`) | on | nothing |
 | This Hermes install and the plugin catalog (`local`) | on | nothing, no network |
 | Firecrawl web search (`firecrawl`) | off | `FIRECRAWL_API_KEY` |
-| Second judge (`judge`) | off | `llm`: your own model. `jev`: `TYPESAFE_API_KEY` |
+| Second judge (`judge`) | off | `llm`: your own model. `jev`: `TYPESAFE_API_KEY`. `gemini`: `GEMINI_API_KEY` |
 | Seed inputs (`workspace`, `memory`, `chats`) | on | nothing |
 
 Only you change a switch: `/pioneer enable firecrawl`, `/pioneer disable chats`, `/pioneer judge jev`. The agent can read the options and recommend. It cannot change them.
 
-The second judge gives an independent probability that each existing tool already does the job. It can raise how much a tool covers, never lower it, so it can only cost a gap originality. Its thresholds (0.70 for "does the job", 0.50 for "covers part") are starting values from one test round. They are not calibrated yet.
+The second judge gives an independent probability that each existing tool already does the job. It can raise how much a tool covers, never lower it, so it can only cost a gap originality. Its thresholds (0.70 for "does the job", 0.50 for "covers part") are starting values from one test round. They are not calibrated yet, and they were set with the `jev` judge. The `gemini` judge (`gemini-decision-2`) uses the same thresholds until a labelled round says otherwise.
 
 Pioneer also works with search tools your agent already has (web search, Reddit, X, papers, other MCP servers). Pioneer never calls them. The agent runs them and passes the results in, where they are cited and scored like any other Signal.
 
@@ -104,7 +104,7 @@ The backend has three GET routes under `/api/plugins/pioneer/` (`board`, `gap/{i
 - Runs one command: `git log -15 --pretty=%s` in the project folder, with a 5 second limit.
 - Redacts keys, tokens, long hex strings and email addresses from the seed. The seed goes to your own model only.
 - Sends search queries, and nothing else, to `hn.algolia.com`, `api.github.com` and `api.openalex.org`. With Firecrawl on, also to `api.firecrawl.dev`. Queries that look private (an email, a path, a key, a long number) are refused before they leave.
-- With `judge: jev`, sends the gap's title and description and each candidate's name and description to `api.typesafe.ai`. With `judge: llm`, sends the same to your own Hermes model through `ctx.llm`.
+- With `judge: jev`, sends the gap's title and description and each candidate's name and description to `api.typesafe.ai`. With `judge: gemini`, sends the same to `generativelanguage.googleapis.com`. With `judge: llm`, sends the same to your own Hermes model through `ctx.llm`.
 - Writes only `plugin-data/pioneer/` under the Hermes home: one JSON file per round and `board.html`.
 - No background process. No telemetry. No self-update. In a cron or gateway run every source has a timeout, and a failed source becomes a line on the board.
 

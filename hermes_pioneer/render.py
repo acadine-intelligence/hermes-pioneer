@@ -83,7 +83,7 @@ def setup(report: dict) -> str:
     if report["recommended"]:
         out += ["", "Recommended for this install:"]
         out += [f"{i}. {r['do']}. {r['why']} How: `{r['how']}`" for i, r in enumerate(report["recommended"], 1)]
-    out += ["", "Change a switch: /pioneer enable <id>, /pioneer disable <id>, /pioneer judge off|llm|jev"]
+    out += ["", "Change a switch: /pioneer enable <id>, /pioneer disable <id>, /pioneer judge off|llm|jev|gemini"]
     return "\n".join(out)
 
 

@@ -129,7 +129,7 @@ def inventory() -> dict[str, Any]:
         "plugins": [str(p) for p in plugins] if isinstance(plugins, list) else [],
         "mcp_servers": sorted(str(k) for k in mcp) if isinstance(mcp, dict) else [],
         "catalog": _catalog(),
-        "keys": {name: bool(secret(name)) for name in ("FIRECRAWL_API_KEY", "TYPESAFE_API_KEY", "GITHUB_TOKEN")},
+        "keys": {name: bool(secret(name)) for name in ("FIRECRAWL_API_KEY", "TYPESAFE_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN")},
         "clis": {name: bool(shutil.which(name)) for name in ("git", "gh")},
     }
 
