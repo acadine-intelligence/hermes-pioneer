@@ -172,9 +172,17 @@ def build(mode: str, *, secret: Callable[[str], str | None] | None = None, llm: 
 UNKNOWN = "an earlier judge"
 
 
-def ran(status: Any) -> bool:
-    """True for a status line that ``build`` returns together with a working judge."""
-    return isinstance(status, str) and (status in ("jev", "llm") or bool(re.fullmatch(r"gemini \([\w.-]{1,60}\)", status)))
+def numbers_source(absence: Any) -> str | None:
+    """Which judge wrote the numbers stored on an absence check, or None when no row holds one.
+
+    ``judge_source`` is written by every pass in which a judge ran. A run stored before that field
+    existed cannot say which judge wrote its numbers: its status line names the last setting, which
+    may have failed or judged nothing. So those numbers are from "an earlier judge", never guessed.
+    """
+    if not isinstance(absence, dict) or not any("judge_p" in c for c in absence.get("candidates") or [] if isinstance(c, dict)):
+        return None
+    source = absence.get("judge_source")
+    return source if isinstance(source, str) and source else UNKNOWN
 
 
 def judge(ask: Ask | None, gap: dict, candidates: list[dict]) -> tuple[dict[str, float], str | None]:

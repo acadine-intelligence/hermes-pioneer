@@ -538,62 +538,55 @@ def test_stored_judge_numbers_only_count_for_the_judge_now_in_use(home, project,
     assert not [c for c in g["absence"]["candidates"] if "judge_p" in c] and g["absence"]["judge_source"] == "jev"
 
 
-def old_run_with_jev_numbers(svc, project, monkeypatch, last_status):
-    """A run as plugin 0.4.0 stored it: jev numbers on the rows, a status line, no judge_source."""
+@pytest.mark.parametrize("last", [
+    {"backend": "jev"},                                                    # as 0.4.0 stored a jev pass that answered
+    {"backend": "jev", "error": "RuntimeError: HTTP 401"},                 # a failed jev pass over numbers llm may have written
+    {"backend": "llm"}, {"backend": "off"}, None,
+    {"backend": "jev: TYPESAFE_API_KEY is not set, so the judge is off"}])
+def test_numbers_on_a_run_stored_before_judge_source_are_from_an_unknown_judge(home, project, tmp_path, monkeypatch, last):
+    """Plugin 0.4.0 stored judge numbers and a status line, and nothing that says which judge wrote the numbers."""
+    cfg = {"judge": "jev"}
+    svc = make(home, tmp_path / "u", cfg=cfg, secret=lambda n: "k")
     monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {k: {"noul": 0.9} for k in body["questions"]})
     run, _ = round_one(svc, project)
     assert checked(svc, run, {})["result"]["judge_exists"] == 0.9
     r, g = svc.trail.find_gap(f"{run}.g1")
     del g["absence"]["judge_source"]
-    g["absence"]["judge"] = {"backend": last_status}
+    g["absence"].pop("judge", None) if last is None else g["absence"].update(judge=last)
     svc.trail.save(r)
+
+    cfg["judge"] = "gemini"                                    # the setting changes; no pass has run since the upgrade
+    board = svc.board()
+    assert board["gaps"][0]["judged_by"] == "an earlier judge" and "Judge (an earlier judge)" in render.board(board)
+    assert "Judge numbers from: an earlier judge" in render.gap(svc.gap(f"{run}.g1"))
+    svc.secret = lambda n: None                                # gemini with no key, twice: nothing ran, nothing is renamed
+    for _ in range(2):
+        out = checked(svc, run, {})
+        assert out["judge"]["numbers_from"] == "an earlier judge" and out["result"]["judge_exists"] == 0.9
 
     def down(url, body, headers, timeout):
         raise judge.JudgeError("HTTP 400 INVALID_ARGUMENT")
     monkeypatch.setattr(judge, "_post", down)
-    return run
+    svc.secret = lambda n: "k"
+    for mode, status in (("gemini", "gemini (gemini-decision-2)"), ("jev", "jev")):   # a real pass by any judge drops them, with a note
+        r, g = svc.trail.find_gap(f"{run}.g1")
+        for c in g["absence"]["candidates"][:1]:
+            c["judge_p"] = 0.9
+        g["absence"].pop("judge_source", None)
+        svc.trail.save(r)
+        cfg["judge"] = mode
+        out = checked(svc, run, {})
+        assert out["judge"] == {"backend": status, "dropped_from": "an earlier judge", "error": "HTTP 400 INVALID_ARGUMENT"}
+        assert out["result"]["judge_exists"] is None and out["result"]["judged_by"] is None
 
 
-def test_an_older_run_keeps_jev_numbers_for_jev_and_never_lends_them_to_another_judge(home, project, tmp_path, monkeypatch):
-    cfg = {"judge": "jev"}
-    svc = make(home, tmp_path / "o", cfg=cfg, secret=lambda n: "k")
-    run = old_run_with_jev_numbers(svc, project, monkeypatch, "jev")
-    assert checked(svc, run, {})["result"]["judge_exists"] == 0.9          # jev again, call fails: jev's numbers stay
-
-    svc = make(home, tmp_path / "o2", cfg=cfg, secret=lambda n: "k")
-    run = old_run_with_jev_numbers(svc, project, monkeypatch, "jev")
-    cfg["judge"], svc.secret = "gemini", (lambda n: None)                  # gemini set with no key, twice
-    for _ in range(2):
-        assert checked(svc, run, {})["judge"]["numbers_from"] == "jev"
-    svc.secret = lambda n: "k"                                             # key added, the gemini call fails
-    out = checked(svc, run, {})
-    assert out["judge"]["dropped_from"] == "jev" and out["result"]["judge_exists"] is None
-    assert out["result"]["verdict"] == "pioneer"
-
-
-@pytest.mark.parametrize("last", ["off", "jev: TYPESAFE_API_KEY is not set, so the judge is off",
-                                  "llm: the Hermes model is not available here, so the judge is off", None])
-def test_an_older_run_whose_last_pass_judged_nothing_has_numbers_from_an_unknown_judge(home, project, tmp_path, monkeypatch, last):
-    cfg = {"judge": "jev"}
-    svc = make(home, tmp_path / "u", cfg=cfg, secret=lambda n: "k")
-    run = old_run_with_jev_numbers(svc, project, monkeypatch, last)
-    cfg["judge"] = "off"
-    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": "an earlier judge"}
-    cfg["judge"] = "jev"                                                   # a real pass: unknown numbers are dropped, and said so
-    out = checked(svc, run, {})
-    assert out["judge"] == {"backend": "jev", "dropped_from": "an earlier judge", "error": "HTTP 400 INVALID_ARGUMENT"}
-    assert out["result"]["judge_exists"] is None
-
-
-def test_ran_accepts_only_status_lines_a_working_judge_leaves():
-    assert all(judge.ran(s) for s in ("jev", "llm", "gemini (gemini-decision-2)"))
-    assert not any(judge.ran(s) for s in ("off", "", None, 3, "gemini", "gemini: GEMINI_API_KEY is not set, so the judge is off",
-                                          "jev: TYPESAFE_API_KEY has characters a key cannot have, so the judge is off"))
-    for mode, kw in (("jev", {"secret": lambda n: "k"}), ("gemini", {"secret": lambda n: "k"}), ("llm", {"llm": object()})):
-        assert judge.ran(judge.build(mode, **kw)[1])
-    for mode, kw in (("jev", {"secret": lambda n: None}), ("gemini", {"secret": lambda n: "a b"}), ("llm", {}), ("off", {})):
-        ask, status = judge.build(mode, **kw)
-        assert ask is None and not judge.ran(status)
+def test_numbers_source_reads_only_what_was_recorded():
+    rows = [{"id": "C1", "judge_p": 0.9}, {"id": "C2"}]
+    assert judge.numbers_source({"candidates": rows, "judge_source": "jev"}) == "jev"
+    assert judge.numbers_source({"candidates": rows, "judge": {"backend": "jev"}}) == "an earlier judge"
+    assert judge.numbers_source({"candidates": rows, "judge_source": ""}) == "an earlier judge"
+    assert judge.numbers_source({"candidates": [{"id": "C2"}], "judge_source": "jev"}) is None
+    assert judge.numbers_source(None) is None and judge.numbers_source({"candidates": None}) is None
 
 
 def test_judge_questions_address_rows_by_id():
@@ -808,8 +801,14 @@ def test_plugin_registers_what_the_manifest_declares(home, project, tmp_path, mo
     assert ctx.cfg == {"source_firecrawl": True}
     assert "needs FIRECRAWL_API_KEY" in ctx.commands["pioneer"]("enable firecrawl")
     assert "takes: off, llm, jev, gemini" in ctx.commands["pioneer"]("judge maybe") and "judge" not in ctx.cfg
-    assert "needs GEMINI_API_KEY; until that is set the judge stays off" in ctx.commands["pioneer"]("judge gemini")
+    for refused in (None, "  \n", "a b", "ab\ncd"):            # unset, blank or a key the judge would refuse
+        monkeypatch.setattr(mod.host, "secret", lambda name, v=refused: v)
+        assert "needs GEMINI_API_KEY; until that is set to a usable key the judge stays off" in ctx.commands["pioneer"]("judge gemini")
+        assert ctx.cfg.pop("judge") == "gemini"
+    monkeypatch.setattr(mod.host, "secret", lambda name: " AIza-usable_key.1\n")
+    assert "It needs GEMINI_API_KEY" not in ctx.commands["pioneer"]("judge gemini")
     assert ctx.cfg.pop("judge") == "gemini"
+    monkeypatch.setattr(mod.host, "secret", lambda name: None)
     assert "No switch named" in ctx.commands["pioneer"]("enable judge")
     assert "no gaps yet" in ctx.commands["pioneer"]("")
     import argparse

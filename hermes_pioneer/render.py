@@ -46,8 +46,8 @@ def board(b: dict) -> str:
                    "durability 5. Originality is shown but not weighted; build needs need 55, value 50, fit 50.")
     if judged:
         # Name the judge that wrote the numbers shown, which can differ from the current setting.
-        by = sorted({g["judged_by"] for g in gaps if g.get("judge_exists") is not None and g.get("judged_by")})
-        out.append(f"Judge ({', '.join(by) if by else b['judge']}) = highest probability that an existing tool already does the job.")
+        by = sorted({g.get("judged_by") or "an earlier judge" for g in gaps if g.get("judge_exists") is not None})
+        out.append(f"Judge ({', '.join(by)}) = highest probability that an existing tool already does the job.")
     if b["errors"]:
         out.append(f"{len(b['errors'])} searches failed, so coverage has holes: " + "; ".join(b["errors"][:4]))
     return "\n".join(out)
@@ -67,6 +67,8 @@ def gap(detail: dict) -> str:
     ab = g.get("absence")
     if ab:
         out += ["", f"Absence check: {len(ab['queries'])} searches, answered by {', '.join(ab['sources_ok']) or 'nothing'}"]
+        if any(c.get("judge_p") is not None for c in ab["candidates"]):
+            out.append(f"Judge numbers from: {ab.get('judge_source') or 'an earlier judge'}")
         for c in ab["candidates"]:
             jp = f", judge {c['judge_p']}" if c.get("judge_p") is not None else ""
             out.append(f"  {c['id']} {c.get('ruling') or 'unruled'}{jp}: {c['title']} {c['url']}  {c.get('why', '')}")

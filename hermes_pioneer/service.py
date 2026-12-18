@@ -305,7 +305,7 @@ class Pioneer:
                 "pioneer": s["pioneer"], "provisional": s["provisional"], "need": s["need"],
                 "originality": s["originality"], "counterfactual": s["counterfactual"], "value": s["value"],
                 "durability": s["durability"], "fit": s["fit"], "judge_exists": s.get("judge_exists"),
-                "judged_by": (gap.get("absence") or {}).get("judge_source") if s.get("judge_exists") is not None else None,
+                "judged_by": judge_mod.numbers_source(gap.get("absence")),
                 "evidence": len(gap["evidence"]), "sources": s["sources"],
                 "audience": gap.get("audience", "market")}
 
@@ -378,14 +378,10 @@ class Pioneer:
                 self.trail.save(run)
                 raise ValueError("run the search first: call pioneer_absence with `queries`")
             ask, status = judge_mod.build(self._settings()["judge"], secret=self.secret, llm=self.llm)
-            has_numbers = any("judge_p" in c for c in ab["candidates"])
-            # judge_source is the status line of the judge that wrote the stored numbers, model included.
-            # A run stored before this field existed gets it once, from its last status line, and only
-            # when that line is one a judge that really ran would leave. Anything else is unknown.
-            if has_numbers and "judge_source" not in ab:
-                last = (ab.get("judge") or {}).get("backend")
-                ab["judge_source"] = last if judge_mod.ran(last) else judge_mod.UNKNOWN
-            source = ab.get("judge_source")
+            # judge_source is the status line of the judge that wrote the stored numbers (model included for
+            # gemini). Numbers on a run stored before this field existed are from an unknown judge.
+            source = judge_mod.numbers_source(ab)
+            has_numbers = source is not None
             ab["judge"] = {"backend": status}
             if ask is not None:
                 if has_numbers and source != status:        # another judge's numbers never count under this one's name
