@@ -371,6 +371,224 @@ def test_nearest_tool_prefers_judge_then_installed_and_judge_never_skips_close_r
     assert "C99" in asked and len(asked) == judge.MAX_CANDIDATES
 
 
+def test_gemini_judge_maps_keys_sends_the_key_in_a_header_and_checks_the_reply_shape(monkeypatch):
+    sent = {}
+
+    def fake_post(url, body, headers, timeout):
+        sent.update(url=url, body=body, headers=headers)
+        if sent.get("broken"):
+            return {"error": {"message": "nope"}}
+        return {"answers": {"q0": {"type": "noul", "noul": 0.93, "confidence": 0.93},
+                            "q1": {"type": "noul", "noul": 0.02, "confidence": 0.98}, "zz": {"noul": 1.0}},
+                "usage": {"total_input_tokens": 80}}
+    monkeypatch.setattr(judge, "_post", fake_post)
+    cands = [{"id": "acme/cron watch", "title": "a", "text": "x"}, {"id": "C2", "title": "b", "text": "y"}]
+    ask, status = judge.build("gemini", secret=lambda n: "k-123" if n == "GEMINI_API_KEY" else None)
+    assert status == "gemini (gemini-decision-2)"
+    probs, err = judge.judge(ask, {"title": "t", "one_line": "does x"}, cands)
+    assert err is None and probs == {"acme/cron watch": 0.93, "C2": 0.02}
+    assert sent["url"] == judge.GEMINI_URL and "k-123" not in sent["url"]
+    assert sent["headers"] == {"x-goog-api-key": "k-123"}
+    assert sent["body"]["model"] == "gemini-decision-2" and set(sent["body"]["questions"]) == {"q0", "q1"}
+    assert sent["body"]["input"][0]["type"] == "text"
+    assert json.loads(sent["body"]["input"][0]["text"])["candidates"][0]["_row_id"] == "acme/cron watch"
+    assert '"acme/cron watch"' in sent["body"]["questions"]["q0"]["instructions"]
+    sent["broken"] = True                                      # a reply with no answers is not evidence
+    probs, err = judge.judge(ask, {"title": "t"}, cands)
+    assert probs == {} and err == "unexpected answer shape"
+    ask, status = judge.build("gemini", secret=lambda n: None)
+    assert ask is None and status == "gemini: GEMINI_API_KEY is not set, so the judge is off"
+    with pytest.raises(ValueError, match="https"):
+        judge.gemini_ask("k", url="http://example.com/v1beta/decisions")
+
+
+def test_gemini_judge_moves_the_verdict_like_any_other_judge(home, project, tmp_path, monkeypatch):
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.9} for k in body["questions"]}})
+    svc = make(home, tmp_path / "g", cfg={"judge": "gemini"}, secret=lambda n: "k" if n == "GEMINI_API_KEY" else None)
+    run, _ = round_one(svc, project)
+    out = checked(svc, run, {})                                # model said unrelated, gemini says it exists
+    assert out["result"]["verdict"] == "adopt" and out["result"]["judge_exists"] == 0.9
+    assert out["judge"]["backend"] == "gemini (gemini-decision-2)"
+
+
+def test_jev_judge_request_and_both_reply_shapes(monkeypatch):
+    sent = {}
+    replies = [{"result": {"answers": {"C1": {"noul": 0.8}}}}, {"C1": {"noul": 0.3}}]
+
+    def fake_post(url, body, headers, timeout):
+        sent.update(url=url, body=body, headers=headers)
+        return replies.pop(0)
+    monkeypatch.setattr(judge, "_post", fake_post)
+    ask, status = judge.build("jev", secret=lambda n: " k-jev\n" if n == "TYPESAFE_API_KEY" else None)
+    cands = [{"id": "C1", "title": "a", "text": "x"}]
+    assert judge.judge(ask, {"title": "t"}, cands) == ({"C1": 0.8}, None)        # wrapped in {result: ...}
+    assert judge.judge(ask, {"title": "t"}, cands) == ({"C1": 0.3}, None)        # bare answers
+    assert sent["url"] == judge.JEV_URL and sent["headers"] == {"Authorization": "Bearer k-jev"}
+    assert set(sent["body"]) == {"state", "model", "questions"} and sent["body"]["model"] == judge.JEV_MODEL
+    assert set(sent["body"]["questions"]) == {"C1"}
+    for bad in ("http://example.com/x", "https:///x"):
+        with pytest.raises(ValueError, match="https"):
+            judge.jev_ask("k", url=bad)
+        with pytest.raises(ValueError, match="https"):
+            judge.gemini_ask("k", url=bad)
+
+
+def test_post_sends_no_query_merges_headers_and_reports_only_a_status(monkeypatch):
+    log = {}
+
+    class Resp:
+        def __init__(self, status, payload): self.status, self.payload = status, payload
+        def read(self): return self.payload
+
+    class Conn:
+        def __init__(self, host, port, timeout): log.update(host=host, port=port, closed=False)
+        def request(self, method, path, body, headers): log.update(method=method, path=path, body=body, headers=headers)
+        def getresponse(self): return log["resp"]
+        def close(self): log["closed"] = True
+    monkeypatch.setattr(judge.http.client, "HTTPSConnection", Conn)
+    log["resp"] = Resp(200, b'{"answers": {}}')
+    assert judge._post("https://example.com/v1/x?key=SECRET", {"a": 1}, {"x-goog-api-key": "k"}, 3.0) == {"answers": {}}
+    assert (log["host"], log["port"], log["method"], log["path"]) == ("example.com", 443, "POST", "/v1/x")
+    assert log["headers"]["x-goog-api-key"] == "k" and log["headers"]["Content-Type"] == "application/json" and log["closed"]
+    log["resp"] = Resp(400, b'{"error": {"status": "INVALID_ARGUMENT", "message": "the key k-secret is bad"}}')
+    with pytest.raises(RuntimeError) as exc:
+        judge._post("https://example.com/v1/x", {}, {}, 3.0)
+    assert str(exc.value) == "HTTP 400 INVALID_ARGUMENT" and log["closed"] and isinstance(exc.value, judge.JudgeError)
+    for body in (b"<html>k-secret</html>", b'{"error": {"status": "AIzaSyD4nR7kQ2mXw9bLpT6vHc1ZsE8uJf0GyNa"}}',
+                 b'{"error": {"status": "Mixed_Case"}}', '{"error": {"status": "ÄÖÜ"}}'.encode()):
+        log["resp"] = Resp(500, body)                          # nothing that could be a key or free text is echoed
+        with pytest.raises(judge.JudgeError) as exc:
+            judge._post("https://example.com/v1/x", {}, {}, 3.0)
+        assert str(exc.value) == "HTTP 500"
+
+
+@pytest.mark.parametrize("mode,name", [("gemini", "GEMINI_API_KEY"), ("jev", "TYPESAFE_API_KEY")])
+def test_a_key_never_reaches_an_error_the_run_file_or_the_tool_result(home, project, tmp_path, monkeypatch, mode, name):
+    key = "sk-DISTINCT-9f3a"
+    ask, status = judge.build(mode, secret=lambda n: "sk-DIS\nTINCT" if n == name else None)   # a newline inside the key
+    assert ask is None and status == f"{mode}: {name} has characters a key cannot have, so the judge is off"
+    assert judge.clean_key(key + "\r\n") == key and judge.clean_key("a b") is None and judge.clean_key(None) is None
+    blank = judge.build(mode, secret=lambda n: "  \n")
+    assert blank == (None, f"{mode}: {name} is not set, so the judge is off")
+    from hermes_pioneer import host
+    monkeypatch.setattr(host, "hermes_home", lambda: home)
+    monkeypatch.setattr(host, "_config", lambda: {})
+    monkeypatch.setattr(host, "_catalog", lambda cap=4000: [])
+    monkeypatch.setattr(host, "secret", lambda n: "sk-DIS\nTINCT")
+    keys = host.inventory()["keys"]                            # setup does not call a refused judge key ready
+    assert keys[name] is False and keys["FIRECRAWL_API_KEY"] is True
+
+    def leaky(url, body, headers, timeout):                    # what http.client does with a bad header value
+        raise ValueError(f"Invalid header value b'{list(headers.values())[0]}'")
+    monkeypatch.setattr(judge, "_post", leaky)
+    svc = make(home, tmp_path / "k", cfg={"judge": mode}, secret=lambda n: key if n == name else None)
+    run, _ = round_one(svc, project)
+    out = checked(svc, run, {})
+    assert out["judge"]["error"] == "ValueError" and out["result"]["verdict"] == "pioneer"
+    assert key not in json.dumps(out)
+    assert not [f for f in (tmp_path / "k").rglob("*") if f.is_file() and key in f.read_text(errors="ignore")]
+
+
+def test_stored_judge_numbers_only_count_for_the_judge_now_in_use(home, project, tmp_path, monkeypatch):
+    G = "gemini (gemini-decision-2)"
+    cfg = {"judge": "gemini"}
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.9} for k in body["questions"]}})
+    monkeypatch.setattr(judge, "MAX_CANDIDATES", 1)            # the cap: one row asked a pass
+    svc = make(home, tmp_path / "s", cfg=cfg, secret=lambda n: "k")
+    run, _ = round_one(svc, project)
+    out = checked(svc, run, {})
+    assert out["result"]["verdict"] == "adopt" and out["result"]["judged_by"] == G and out["judge"] == {"backend": G}
+    _, g = svc.trail.find_gap(f"{run}.g1")
+    first = [c for c in g["absence"]["candidates"] if "judge_p" in c]
+    assert len(first) == 1 and g["absence"]["judge_source"] == G
+    other = next(c for c in g["absence"]["candidates"] if c["id"] != first[0]["id"])
+
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
+        "answers": {k: {"noul": 0.1} for k in body["questions"]}})
+    out = checked(svc, run, {other["title"]: "partial"})      # another row goes first; the 0.9 row is not asked again
+    _, g = svc.trail.find_gap(f"{run}.g1")
+    kept = {c["id"]: c["judge_p"] for c in g["absence"]["candidates"] if "judge_p" in c}
+    assert kept == {first[0]["id"]: 0.9, other["id"]: 0.1} and out["result"]["judge_exists"] == 0.9
+
+    def down(url, body, headers, timeout):
+        raise judge.JudgeError("HTTP 503")
+    monkeypatch.setattr(judge, "_post", down)                 # same judge fails: its last numbers stay, and the result says so
+    out = checked(svc, run, {})
+    assert out["judge"] == {"backend": G, "error": "HTTP 503", "numbers_from": G + ", an earlier pass"}
+    assert out["result"]["judge_exists"] == 0.9
+
+    cfg["judge"] = "off"                                       # judge off: numbers stay and the result says whose they are
+    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": G}
+    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": G}      # and still says so on the next pass
+    assert f"Judge ({G})" in render.board(svc.board())         # the board names the judge that wrote the numbers
+
+    svc.secret = lambda n: None                                # judge set but no key: nothing ran, the numbers are still gemini's
+    cfg["judge"] = "jev"
+    for _ in range(2):
+        out = checked(svc, run, {})
+        assert out["judge"]["numbers_from"] == G and "not set" in out["judge"]["backend"]
+
+    svc.secret = lambda n: "k"                                 # jev runs and fails: gemini numbers must not count as jev's
+    out = checked(svc, run, {})
+    _, g = svc.trail.find_gap(f"{run}.g1")
+    assert out["judge"] == {"backend": "jev", "dropped_from": G, "error": "HTTP 503"}
+    assert out["result"]["verdict"] == "pioneer" and out["result"]["judged_by"] is None
+    assert not [c for c in g["absence"]["candidates"] if "judge_p" in c] and g["absence"]["judge_source"] == "jev"
+
+
+@pytest.mark.parametrize("last", [
+    {"backend": "jev"},                                                    # as 0.4.0 stored a jev pass that answered
+    {"backend": "jev", "error": "RuntimeError: HTTP 401"},                 # a failed jev pass over numbers llm may have written
+    {"backend": "llm"}, {"backend": "off"}, None,
+    {"backend": "jev: TYPESAFE_API_KEY is not set, so the judge is off"}])
+def test_numbers_on_a_run_stored_before_judge_source_are_from_an_unknown_judge(home, project, tmp_path, monkeypatch, last):
+    """Plugin 0.4.0 stored judge numbers and a status line, and nothing that says which judge wrote the numbers."""
+    cfg = {"judge": "jev"}
+    svc = make(home, tmp_path / "u", cfg=cfg, secret=lambda n: "k")
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {k: {"noul": 0.9} for k in body["questions"]})
+    run, _ = round_one(svc, project)
+    assert checked(svc, run, {})["result"]["judge_exists"] == 0.9
+    r, g = svc.trail.find_gap(f"{run}.g1")
+    del g["absence"]["judge_source"]
+    g["absence"].pop("judge", None) if last is None else g["absence"].update(judge=last)
+    svc.trail.save(r)
+
+    cfg["judge"] = "gemini"                                    # the setting changes; no pass has run since the upgrade
+    board = svc.board()
+    assert board["gaps"][0]["judged_by"] == "an earlier judge" and "Judge (an earlier judge)" in render.board(board)
+    assert "Judge numbers from: an earlier judge" in render.gap(svc.gap(f"{run}.g1"))
+    svc.secret = lambda n: None                                # gemini with no key, twice: nothing ran, nothing is renamed
+    for _ in range(2):
+        out = checked(svc, run, {})
+        assert out["judge"]["numbers_from"] == "an earlier judge" and out["result"]["judge_exists"] == 0.9
+
+    def down(url, body, headers, timeout):
+        raise judge.JudgeError("HTTP 400 INVALID_ARGUMENT")
+    monkeypatch.setattr(judge, "_post", down)
+    svc.secret = lambda n: "k"
+    for mode, status in (("gemini", "gemini (gemini-decision-2)"), ("jev", "jev")):   # a real pass by any judge drops them, with a note
+        r, g = svc.trail.find_gap(f"{run}.g1")
+        for c in g["absence"]["candidates"][:1]:
+            c["judge_p"] = 0.9
+        g["absence"].pop("judge_source", None)
+        svc.trail.save(r)
+        cfg["judge"] = mode
+        out = checked(svc, run, {})
+        assert out["judge"] == {"backend": status, "dropped_from": "an earlier judge", "error": "HTTP 400 INVALID_ARGUMENT"}
+        assert out["result"]["judge_exists"] is None and out["result"]["judged_by"] is None
+
+
+def test_numbers_source_reads_only_what_was_recorded():
+    rows = [{"id": "C1", "judge_p": 0.9}, {"id": "C2"}]
+    assert judge.numbers_source({"candidates": rows, "judge_source": "jev"}) == "jev"
+    assert judge.numbers_source({"candidates": rows, "judge": {"backend": "jev"}}) == "an earlier judge"
+    assert judge.numbers_source({"candidates": rows, "judge_source": ""}) == "an earlier judge"
+    assert judge.numbers_source({"candidates": [{"id": "C2"}], "judge_source": "jev"}) is None
+    assert judge.numbers_source(None) is None and judge.numbers_source({"candidates": None}) is None
+
+
 def test_judge_questions_address_rows_by_id():
     cands = [{"id": "C1", "title": "a", "text": "x"}, {"id": "C2", "title": "b", "text": "y"}]
     qs = judge.questions_for(cands)
@@ -522,6 +740,21 @@ def test_setup_flags_jev_judge_without_key():
     assert not any("TypeSafe key or switch" in r["do"] for r in keyed["recommended"])
 
 
+def test_setup_knows_the_gemini_judge():
+    get = lambda k, d=None: "gemini" if k == "judge" else d
+    rep = options.report(get, INVENTORY)
+    row = next(o for o in rep["options"] if o["id"] == "judge")
+    assert row["state"] == "gemini" and row["ready"] is False and row["needs"] == "GEMINI_API_KEY"
+    assert rep["recommended"][0]["do"] == "Add a Gemini key or switch the judge"
+    keyed = options.report(get, {**INVENTORY, "keys": {"GEMINI_API_KEY": True}})
+    assert next(o for o in keyed["options"] if o["id"] == "judge")["ready"] is True
+    off = options.report(lambda k, d=None: d, {**INVENTORY, "keys": {"GEMINI_API_KEY": True}})
+    assert any(r["how"] == "/pioneer judge gemini" for r in off["recommended"])
+    both = options.report(lambda k, d=None: d, {**INVENTORY, "keys": {"GEMINI_API_KEY": True, "TYPESAFE_API_KEY": True}})
+    assert any(r["how"] == "/pioneer judge jev" for r in both["recommended"])
+    assert "generativelanguage.googleapis.com" in row["sends"]
+
+
 # ---- adapter -------------------------------------------------------------------------------------
 
 class FakeCtx:
@@ -567,7 +800,15 @@ def test_plugin_registers_what_the_manifest_declares(home, project, tmp_path, mo
     assert "Firecrawl web search: on" in ctx.commands["pioneer"]("enable firecrawl")
     assert ctx.cfg == {"source_firecrawl": True}
     assert "needs FIRECRAWL_API_KEY" in ctx.commands["pioneer"]("enable firecrawl")
-    assert "takes: off, llm, jev" in ctx.commands["pioneer"]("judge maybe") and "judge" not in ctx.cfg
+    assert "takes: off, llm, jev, gemini" in ctx.commands["pioneer"]("judge maybe") and "judge" not in ctx.cfg
+    for refused in (None, "  \n", "a b", "ab\ncd"):            # unset, blank or a key the judge would refuse
+        monkeypatch.setattr(mod.host, "secret", lambda name, v=refused: v)
+        assert "needs GEMINI_API_KEY; until that is set to a usable key the judge stays off" in ctx.commands["pioneer"]("judge gemini")
+        assert ctx.cfg.pop("judge") == "gemini"
+    monkeypatch.setattr(mod.host, "secret", lambda name: " AIza-usable_key.1\n")
+    assert "It needs GEMINI_API_KEY" not in ctx.commands["pioneer"]("judge gemini")
+    assert ctx.cfg.pop("judge") == "gemini"
+    monkeypatch.setattr(mod.host, "secret", lambda name: None)
     assert "No switch named" in ctx.commands["pioneer"]("enable judge")
     assert "no gaps yet" in ctx.commands["pioneer"]("")
     import argparse

@@ -51,4 +51,4 @@ You write the queries, the gaps and the rulings. The plugin fetches, checks your
 
 ## Setup
 
-`pioneer_setup` lists the sources, the optional second judge and the seed inputs, with what each one sends and costs, plus recommendations for this install. Only the user changes a switch: `/pioneer enable <id>`, `/pioneer disable <id>`, `/pioneer judge off|llm|jev`.
+`pioneer_setup` lists the sources, the optional second judge and the seed inputs, with what each one sends and costs, plus recommendations for this install. Only the user changes a switch: `/pioneer enable <id>`, `/pioneer disable <id>`, `/pioneer judge off|llm|jev|gemini`.

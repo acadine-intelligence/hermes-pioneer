@@ -28,12 +28,14 @@ OPTIONS: list[dict[str, Any]] = [
     {"id": "firecrawl", "group": "source", "setting": "source_firecrawl", "default": False, "title": "Firecrawl web search",
      "adds": "The open web: product sites and pricing pages GitHub and Hacker News miss. Strongest absence check.",
      "sends": "search queries to api.firecrawl.dev", "needs": "FIRECRAWL_API_KEY", "cost": "about 2 Firecrawl credits a search"},
-    {"id": "judge", "group": "judge", "setting": "judge", "default": "off", "choices": ("off", "llm", "jev"),
+    {"id": "judge", "group": "judge", "setting": "judge", "default": "off", "choices": ("off", "llm", "jev", "gemini"),
      "title": "Second judge on the absence check",
      "adds": "An independent probability that each existing tool already does the job. It can only lower originality.",
-     "sends": "jev: the gap and candidate descriptions to api.typesafe.ai. llm: the same to your own Hermes model.",
-     "needs": None, "state_needs": {"jev": "TYPESAFE_API_KEY"},
-     "cost": "jev: a fraction of a cent a gap, needs TYPESAFE_API_KEY. llm: your own tokens."},
+     "sends": "jev: the gap and candidate descriptions to api.typesafe.ai. gemini: the same to "
+              "generativelanguage.googleapis.com (gemini-decision-2). llm: the same to your own Hermes model.",
+     "needs": None, "state_needs": {"jev": "TYPESAFE_API_KEY", "gemini": "GEMINI_API_KEY"},
+     "cost": "jev: a fraction of a cent a gap, needs TYPESAFE_API_KEY. gemini: about 3,000 input tokens for a gap "
+             "with 20 candidates, billed to your Google key, needs GEMINI_API_KEY. llm: your own tokens."},
     {"id": "workspace", "group": "seed", "setting": "seed_workspace", "default": True, "title": "Read the project folder",
      "adds": "README, agent rules, manifests, top-level names and the last 15 commit subjects.",
      "sends": "nothing; shown to your own model only", "needs": None, "cost": "free"},
@@ -125,6 +127,11 @@ def report(get: Callable[[str, Any], Any], inventory: dict) -> dict[str, Any]:
             recs.append({"do": "Turn on the Jev judge", "why": "You already have a TypeSafe key. The model that invents a gap "
                          "also rules on its rivals; a calibrated second judge keeps that honest for a fraction of a cent.",
                          "how": "/pioneer judge jev"})
+        elif keys.get("GEMINI_API_KEY"):
+            recs.append({"do": "Turn on the Gemini judge", "why": "You already have a Gemini key. The model that invents a gap "
+                         "also rules on its rivals; a second judge keeps that honest. It sends gap and candidate descriptions "
+                         "to Google, and the key must be allowed to call the Decisions API.",
+                         "how": "/pioneer judge gemini"})
         else:
             recs.append({"do": "Turn on the second judge with your own model", "why": "The model that invents a gap also rules on "
                          "its rivals. A fresh-context second look can only lower originality. It spends your own tokens.",
@@ -132,6 +139,10 @@ def report(get: Callable[[str, Any], Any], inventory: dict) -> dict[str, Any]:
     elif state["judge"] == "jev" and not keys.get("TYPESAFE_API_KEY"):
         recs.insert(0, {"do": "Add a TypeSafe key or switch the judge", "why": "The judge is set to jev but no TypeSafe key "
                         "is set, so every round runs without a second judge.", "how": "add TYPESAFE_API_KEY to the Hermes .env "
+                        "file, or /pioneer judge llm"})
+    elif state["judge"] == "gemini" and not keys.get("GEMINI_API_KEY"):
+        recs.insert(0, {"do": "Add a Gemini key or switch the judge", "why": "The judge is set to gemini but no Gemini key "
+                        "is set, so every round runs without a second judge.", "how": "add GEMINI_API_KEY to the Hermes .env "
                         "file, or /pioneer judge llm"})
     if state["github"] == "on" and not keys.get("GITHUB_TOKEN"):
         recs.append({"do": "Add a GitHub token", "why": "Without one GitHub allows 10 searches a minute, and a busy round "
