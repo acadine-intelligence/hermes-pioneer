@@ -45,7 +45,9 @@ def board(b: dict) -> str:
         out.append("[own] = tooling for our own work: score = need 35, value 25, counterfactual 20, fit 15, "
                    "durability 5. Originality is shown but not weighted; build needs need 55, value 50, fit 50.")
     if judged:
-        out.append(f"Judge ({b['judge']}) = highest probability that an existing tool already does the job.")
+        # Name the judge that wrote the numbers shown, which can differ from the current setting.
+        by = sorted({g["judged_by"] for g in gaps if g.get("judge_exists") is not None and g.get("judged_by")})
+        out.append(f"Judge ({', '.join(by) if by else b['judge']}) = highest probability that an existing tool already does the job.")
     if b["errors"]:
         out.append(f"{len(b['errors'])} searches failed, so coverage has holes: " + "; ".join(b["errors"][:4]))
     return "\n".join(out)

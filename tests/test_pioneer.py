@@ -491,16 +491,18 @@ def test_a_key_never_reaches_an_error_the_run_file_or_the_tool_result(home, proj
 
 
 def test_stored_judge_numbers_only_count_for_the_judge_now_in_use(home, project, tmp_path, monkeypatch):
+    G = "gemini (gemini-decision-2)"
     cfg = {"judge": "gemini"}
     monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
         "answers": {k: {"noul": 0.9} for k in body["questions"]}})
     monkeypatch.setattr(judge, "MAX_CANDIDATES", 1)            # the cap: one row asked a pass
     svc = make(home, tmp_path / "s", cfg=cfg, secret=lambda n: "k")
     run, _ = round_one(svc, project)
-    assert checked(svc, run, {})["result"]["verdict"] == "adopt"
+    out = checked(svc, run, {})
+    assert out["result"]["verdict"] == "adopt" and out["result"]["judged_by"] == G and out["judge"] == {"backend": G}
     _, g = svc.trail.find_gap(f"{run}.g1")
     first = [c for c in g["absence"]["candidates"] if "judge_p" in c]
-    assert len(first) == 1 and g["absence"]["judge_source"] == "gemini"
+    assert len(first) == 1 and g["absence"]["judge_source"] == G
     other = next(c for c in g["absence"]["candidates"] if c["id"] != first[0]["id"])
 
     monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
@@ -512,40 +514,86 @@ def test_stored_judge_numbers_only_count_for_the_judge_now_in_use(home, project,
 
     def down(url, body, headers, timeout):
         raise judge.JudgeError("HTTP 503")
-    monkeypatch.setattr(judge, "_post", down)                 # same judge fails: its last numbers stay, the error shows
+    monkeypatch.setattr(judge, "_post", down)                 # same judge fails: its last numbers stay, and the result says so
     out = checked(svc, run, {})
-    assert out["judge"]["error"] == "HTTP 503" and out["result"]["judge_exists"] == 0.9
+    assert out["judge"] == {"backend": G, "error": "HTTP 503", "numbers_from": G + ", an earlier pass"}
+    assert out["result"]["judge_exists"] == 0.9
 
     cfg["judge"] = "off"                                       # judge off: numbers stay and the result says whose they are
-    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": "gemini"}
+    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": G}
+    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": G}      # and still says so on the next pass
+    assert f"Judge ({G})" in render.board(svc.board())         # the board names the judge that wrote the numbers
 
-    cfg["judge"] = "jev"                                       # another judge fails: gemini numbers must not count as jev's
+    svc.secret = lambda n: None                                # judge set but no key: nothing ran, the numbers are still gemini's
+    cfg["judge"] = "jev"
+    for _ in range(2):
+        out = checked(svc, run, {})
+        assert out["judge"]["numbers_from"] == G and "not set" in out["judge"]["backend"]
+
+    svc.secret = lambda n: "k"                                 # jev runs and fails: gemini numbers must not count as jev's
     out = checked(svc, run, {})
     _, g = svc.trail.find_gap(f"{run}.g1")
-    assert out["judge"]["error"] == "HTTP 503" and out["result"]["verdict"] == "pioneer"
+    assert out["judge"] == {"backend": "jev", "dropped_from": G, "error": "HTTP 503"}
+    assert out["result"]["verdict"] == "pioneer" and out["result"]["judged_by"] is None
     assert not [c for c in g["absence"]["candidates"] if "judge_p" in c] and g["absence"]["judge_source"] == "jev"
 
 
-def test_an_older_run_without_a_recorded_judge_source_reads_it_from_the_last_status(home, project, tmp_path, monkeypatch):
-    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {
-        "answers": {k: {"noul": 0.9} for k in body["questions"]}})
-    cfg = {"judge": "gemini"}
-    svc = make(home, tmp_path / "o", cfg=cfg, secret=lambda n: "k")
+def old_run_with_jev_numbers(svc, project, monkeypatch, last_status):
+    """A run as plugin 0.4.0 stored it: jev numbers on the rows, a status line, no judge_source."""
+    monkeypatch.setattr(judge, "_post", lambda url, body, headers, timeout: {k: {"noul": 0.9} for k in body["questions"]})
     run, _ = round_one(svc, project)
-    checked(svc, run, {})
+    assert checked(svc, run, {})["result"]["judge_exists"] == 0.9
     r, g = svc.trail.find_gap(f"{run}.g1")
-    del g["absence"]["judge_source"]                          # as a run stored before this field existed
+    del g["absence"]["judge_source"]
+    g["absence"]["judge"] = {"backend": last_status}
     svc.trail.save(r)
 
     def down(url, body, headers, timeout):
-        raise judge.JudgeError("HTTP 503")
+        raise judge.JudgeError("HTTP 400 INVALID_ARGUMENT")
     monkeypatch.setattr(judge, "_post", down)
-    assert checked(svc, run, {})["result"]["judge_exists"] == 0.9      # same judge: kept
-    r, g = svc.trail.find_gap(f"{run}.g1")
-    del g["absence"]["judge_source"]
-    svc.trail.save(r)
-    cfg["judge"] = "jev"
-    assert checked(svc, run, {})["result"]["judge_exists"] is None     # another judge: cleared
+    return run
+
+
+def test_an_older_run_keeps_jev_numbers_for_jev_and_never_lends_them_to_another_judge(home, project, tmp_path, monkeypatch):
+    cfg = {"judge": "jev"}
+    svc = make(home, tmp_path / "o", cfg=cfg, secret=lambda n: "k")
+    run = old_run_with_jev_numbers(svc, project, monkeypatch, "jev")
+    assert checked(svc, run, {})["result"]["judge_exists"] == 0.9          # jev again, call fails: jev's numbers stay
+
+    svc = make(home, tmp_path / "o2", cfg=cfg, secret=lambda n: "k")
+    run = old_run_with_jev_numbers(svc, project, monkeypatch, "jev")
+    cfg["judge"], svc.secret = "gemini", (lambda n: None)                  # gemini set with no key, twice
+    for _ in range(2):
+        assert checked(svc, run, {})["judge"]["numbers_from"] == "jev"
+    svc.secret = lambda n: "k"                                             # key added, the gemini call fails
+    out = checked(svc, run, {})
+    assert out["judge"]["dropped_from"] == "jev" and out["result"]["judge_exists"] is None
+    assert out["result"]["verdict"] == "pioneer"
+
+
+@pytest.mark.parametrize("last", ["off", "jev: TYPESAFE_API_KEY is not set, so the judge is off",
+                                  "llm: the Hermes model is not available here, so the judge is off", None])
+def test_an_older_run_whose_last_pass_judged_nothing_has_numbers_from_an_unknown_judge(home, project, tmp_path, monkeypatch, last):
+    cfg = {"judge": "jev"}
+    svc = make(home, tmp_path / "u", cfg=cfg, secret=lambda n: "k")
+    run = old_run_with_jev_numbers(svc, project, monkeypatch, last)
+    cfg["judge"] = "off"
+    assert checked(svc, run, {})["judge"] == {"backend": "off", "numbers_from": "an earlier judge"}
+    cfg["judge"] = "jev"                                                   # a real pass: unknown numbers are dropped, and said so
+    out = checked(svc, run, {})
+    assert out["judge"] == {"backend": "jev", "dropped_from": "an earlier judge", "error": "HTTP 400 INVALID_ARGUMENT"}
+    assert out["result"]["judge_exists"] is None
+
+
+def test_ran_accepts_only_status_lines_a_working_judge_leaves():
+    assert all(judge.ran(s) for s in ("jev", "llm", "gemini (gemini-decision-2)"))
+    assert not any(judge.ran(s) for s in ("off", "", None, 3, "gemini", "gemini: GEMINI_API_KEY is not set, so the judge is off",
+                                          "jev: TYPESAFE_API_KEY has characters a key cannot have, so the judge is off"))
+    for mode, kw in (("jev", {"secret": lambda n: "k"}), ("gemini", {"secret": lambda n: "k"}), ("llm", {"llm": object()})):
+        assert judge.ran(judge.build(mode, **kw)[1])
+    for mode, kw in (("jev", {"secret": lambda n: None}), ("gemini", {"secret": lambda n: "a b"}), ("llm", {}), ("off", {})):
+        ask, status = judge.build(mode, **kw)
+        assert ask is None and not judge.ran(status)
 
 
 def test_judge_questions_address_rows_by_id():

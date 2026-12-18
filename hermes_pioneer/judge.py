@@ -169,6 +169,14 @@ def build(mode: str, *, secret: Callable[[str], str | None] | None = None, llm: 
     return None, "off"
 
 
+UNKNOWN = "an earlier judge"
+
+
+def ran(status: Any) -> bool:
+    """True for a status line that ``build`` returns together with a working judge."""
+    return isinstance(status, str) and (status in ("jev", "llm") or bool(re.fullmatch(r"gemini \([\w.-]{1,60}\)", status)))
+
+
 def judge(ask: Ask | None, gap: dict, candidates: list[dict]) -> tuple[dict[str, float], str | None]:
     """Probability that each candidate already does the job. Never raises."""
     if ask is None or not candidates:

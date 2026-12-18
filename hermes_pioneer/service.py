@@ -305,6 +305,7 @@ class Pioneer:
                 "pioneer": s["pioneer"], "provisional": s["provisional"], "need": s["need"],
                 "originality": s["originality"], "counterfactual": s["counterfactual"], "value": s["value"],
                 "durability": s["durability"], "fit": s["fit"], "judge_exists": s.get("judge_exists"),
+                "judged_by": (gap.get("absence") or {}).get("judge_source") if s.get("judge_exists") is not None else None,
                 "evidence": len(gap["evidence"]), "sources": s["sources"],
                 "audience": gap.get("audience", "market")}
 
@@ -376,24 +377,32 @@ class Pioneer:
             if not ab["queries"]:
                 self.trail.save(run)
                 raise ValueError("run the search first: call pioneer_absence with `queries`")
-            mode = str(self._settings()["judge"] or "off").lower()
-            ask, status = judge_mod.build(mode, secret=self.secret, llm=self.llm)
-            # Which judge wrote the stored numbers. Older runs did not record it, so read the last status line.
-            source = ab.get("judge_source") or str((ab.get("judge") or {}).get("backend", "")).split(" ")[0].rstrip(":")
+            ask, status = judge_mod.build(self._settings()["judge"], secret=self.secret, llm=self.llm)
+            has_numbers = any("judge_p" in c for c in ab["candidates"])
+            # judge_source is the status line of the judge that wrote the stored numbers, model included.
+            # A run stored before this field existed gets it once, from its last status line, and only
+            # when that line is one a judge that really ran would leave. Anything else is unknown.
+            if has_numbers and "judge_source" not in ab:
+                last = (ab.get("judge") or {}).get("backend")
+                ab["judge_source"] = last if judge_mod.ran(last) else judge_mod.UNKNOWN
+            source = ab.get("judge_source")
             ab["judge"] = {"backend": status}
             if ask is not None:
-                if source != mode:              # another judge's numbers never count under this one's name
+                if has_numbers and source != status:        # another judge's numbers never count under this one's name
                     for cand in ab["candidates"]:
                         cand.pop("judge_p", None)
-                ab["judge_source"] = mode
-                # A row the judge is not asked this time (the cap) or does not answer keeps this judge's last number.
+                    ab["judge"]["dropped_from"] = source
+                ab["judge_source"] = status
+                # A row this judge is not asked this time (the cap) or does not answer keeps this judge's last number.
                 probs, err = judge_mod.judge(ask, gap, ab["candidates"])
                 for cid, p in probs.items():
                     by_id[cid]["judge_p"] = p
                 if err:
                     ab["judge"]["error"] = err
-            elif any("judge_p" in c for c in ab["candidates"]):
-                ab["judge"]["numbers_from"] = source or "an earlier judge"
+                    if any("judge_p" in c for c in ab["candidates"]):
+                        ab["judge"]["numbers_from"] = f"{status}, an earlier pass"
+            elif has_numbers:
+                ab["judge"]["numbers_from"] = source
             ab["ruled"] = True
             ab["checked_at"] = self.now()
         score.score_gap(gap, {s["id"]: s for s in run["signals"]})

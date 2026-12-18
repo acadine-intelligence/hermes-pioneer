@@ -289,7 +289,7 @@ def _switch(option_id: str, state: Any) -> str:
     if state and option.get("needs") and not host.secret(option["needs"]):
         note = f" It needs {option['needs']}; until that is set this source reports an error and the round continues."
     key_name = option.get("state_needs", {}).get(state) if isinstance(state, str) else None
-    if key_name and not host.secret(key_name):
+    if key_name and not host.clean_key(host.secret(key_name)):
         note = f" It needs {key_name}; until that is set the judge stays off."
     shown = state if isinstance(state, str) else ("on" if state else "off")
     return f"{option['title']}: {shown}.{note}\nSends: {option['sends']}. Cost: {option['cost']}."
